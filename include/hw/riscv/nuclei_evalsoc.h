@@ -288,9 +288,9 @@ enum
 #define EVALSOC_QSPI0_XIP_SIZE      (EVALSOC_XIP_SIZE)
 #define EVALSOC_DDR_BASE            (0x80000000)
 #define EVALSOC_DDR_SIZE            (0x04000000)//64MB
-#define EVALSOC_ILM_BASE            (0x80000000)
-#define EVALSOC_ILM_SIZE            (0x00800000)//8MB
-#define EVALSOC_DLM_BASE            (0x90000000)
+#define EVALSOC_ILM_BASE            (0x60000000)
+#define EVALSOC_ILM_SIZE            (0x00080000) /* 512 KiB */
+#define EVALSOC_DLM_BASE            (0x70000000)
 #define EVALSOC_DLM_SIZE            (0x00800000)//8MB
 #define EVALSOC_SRAM_BASE           (0xA0000000)
 #define EVALSOC_SRAM_SIZE           (0x20000000)//512MB
