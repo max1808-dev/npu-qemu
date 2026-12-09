@@ -22,6 +22,43 @@
 #include "exec/helper-proto.h"
 #include "exec/cpu_ldst.h"
 #include "internals.h"
+#include "nxnn.h"
+#ifndef CONFIG_USER_ONLY
+#include "qemu/main-loop.h"
+#endif
+
+void HELPER(nxnn)(CPURISCVState *env, uint32_t insn)
+{
+#ifndef CONFIG_USER_ONLY
+    RISCVCPU *cpu = env_archcpu(env);
+    unsigned op = insn >> 25;
+    unsigned rd = (insn >> 7) & 31;
+    uint64_t rs1 = 0, rs2 = 0;
+    uint32_t result;
+
+    if (!(env->mstatus & MSTATUS_XS)) {
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+    }
+    if (op != NXNN_DMA_START) {
+        rs1 = env->gpr[(insn >> 15) & 31];
+    }
+    if (op == NXNN_CONFIG) {
+        rs2 = env->gpr[(insn >> 20) & 31];
+    }
+    if (env->xl == MXL_RV32) {
+        rs1 = (uint32_t)rs1;
+        rs2 = (uint32_t)rs2;
+    }
+    BQL_LOCK_GUARD();
+    result = cpu->nxnn_execute(cpu->nxnn_opaque, op, rs1, rs2);
+    if (rd) {
+        env->gpr[rd] = env->xl == MXL_RV32
+                       ? (target_ulong)(int32_t)result : (target_ulong)result;
+    }
+#else
+    riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+#endif
+}
 
 uint32_t nice_buf[3] = {0};
 

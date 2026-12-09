@@ -700,6 +700,10 @@ struct ArchCPU {
 
     CPURISCVState env;
 
+    uint32_t (*nxnn_execute)(void *opaque, unsigned op,
+                             uint64_t rs1, uint64_t rs2);
+    void *nxnn_opaque;
+
     GDBFeature dyn_csr_feature;
     GDBFeature dyn_vreg_feature;
 

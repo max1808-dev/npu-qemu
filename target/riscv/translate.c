@@ -1176,6 +1176,20 @@ static uint32_t opcode_at(DisasContextBase *dcbase, target_ulong pc)
  * here.  At runtime the TCG helper dispatches to any plugin-registered
  * handler; if none is found it raises an illegal-instruction exception.
  */
+static bool decode_nxnn(DisasContext *ctx, uint32_t insn)
+{
+    /* Match funct7, funct3, opcode and unused source fields. */
+    if ((insn & 0xfe00707f) != 0x0000700b &&
+        (insn & 0xfff0707f) != 0x0200600b &&
+        (insn & 0xfff0707f) != 0x0400600b &&
+        (insn & 0xfffff07f) != 0x0600400b) {
+        return false;
+    }
+    decode_save_opc(ctx, 0);
+    gen_helper_nxnn(tcg_env, tcg_constant_i32(insn));
+    return true;
+}
+
 static bool decode_nice(DisasContext *ctx, uint32_t opcode32)
 {
     uint32_t opcode7 = opcode32 & 0x7f;
@@ -1245,6 +1259,10 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx, uint16_t opcode)
                              translator_lduw(env, &ctx->base,
                                              ctx->base.pc_next + 2));
         ctx->opcode = opcode32;
+
+        if (env_archcpu(env)->nxnn_execute && decode_nxnn(ctx, opcode32)) {
+            return;
+        }
 
         for (size_t i = 0; i < ARRAY_SIZE(decoders); ++i) {
             if (decoders[i].guard_func(ctx->cfg_ptr) &&

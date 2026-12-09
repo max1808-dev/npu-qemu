@@ -1828,6 +1828,10 @@ static RISCVException write_mstatus(CPURISCVState *env, int csrno,
         MSTATUS_MPP | MSTATUS_MXR | MSTATUS_TVM | MSTATUS_TSR |
         MSTATUS_TW | MSTATUS_VS;
 
+    if (env_archcpu(env)->nxnn_execute) {
+        mask |= MSTATUS_XS;
+    }
+
     if (riscv_has_ext(env, RVF)) {
         mask |= MSTATUS_FS;
     }

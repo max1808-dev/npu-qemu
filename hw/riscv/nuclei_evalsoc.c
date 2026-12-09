@@ -25,10 +25,15 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/boards.h"
+#include "exec/address-spaces.h"
+#include "qemu/bswap.h"
 #include "hw/loader.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
+#include "sysemu/tcg.h"
+#include "target/riscv/nxnn.h"
 #include "hw/char/serial.h"
 #include "target/riscv/cpu.h"
 #include "hw/riscv/riscv_hart.h"
@@ -1806,12 +1811,285 @@ static const TypeInfo evalsoc_machine_typeinfo = {
     .instance_size = sizeof(EvalSoCState),
 };
 
+/* Register IDs and writable fields from NPU_Register_Map. */
+static const struct {
+    uint16_t id;
+    uint32_t mask;
+} nxnn_registers[] = {
+    { 0x0000, UINT32_MAX },
+    { 0x0001, UINT32_MAX },
+    { 0x0002, UINT32_MAX },
+    { 0x0100, 0 },
+    { 0x1000, UINT32_MAX },
+    { 0x1001, UINT32_MAX },
+    { 0x1002, 0x01ffffff },
+    { 0x1010, UINT32_MAX },
+    { 0x1011, UINT32_MAX },
+    { 0x1012, 0x01ffffff },
+    { 0x1020, UINT32_MAX },
+    { 0x1021, UINT32_MAX },
+    { 0x1022, 0x01ffffff },
+    { 0x1030, UINT32_MAX },
+    { 0x1031, UINT32_MAX },
+    { 0x1032, 0x01ffffff },
+    { 0x1040, UINT32_MAX },
+    { 0x1041, UINT32_MAX },
+    { 0x1042, 0x01ffffff },
+    { 0x1050, UINT32_MAX },
+    { 0x1051, UINT32_MAX },
+    { 0x1052, 0x01ffffff },
+    { 0x2000, UINT32_MAX },
+    { 0x2001, UINT32_MAX },
+    { 0x2002, UINT32_MAX },
+    { 0x2003, 0x0000ffff },
+    { 0x2010, 0x0000ffff },
+    { 0x2011, UINT32_MAX },
+    { 0x2012, 0xffff0000 },
+    { 0x2013, 0x0000ffff },
+};
+
+#define TYPE_EVALSOC_NXNN "evalsoc-nxnn"
+
+typedef struct EvalSoCNxnnState {
+    SysBusDevice parent_obj;
+    uint32_t regs[ARRAY_SIZE(nxnn_registers)];
+} EvalSoCNxnnState;
+
+enum {
+    NXNN_STATUS_SLOT = 3,
+    NXNN_IFM_SLOT = 4,
+    NXNN_WGT_SLOT = 7,
+    NXNN_BIA_SLOT = 10,
+    NXNN_QM_SLOT = 13,
+    NXNN_QS_SLOT = 16,
+    NXNN_OFM_SLOT = 19,
+    NXNN_SHAPE_SLOT = 22,
+};
+
+#define NXNN_DMA_EN BIT(24)
+#define NXNN_STATUS_DONE BIT(0)
+#define NXNN_STATUS_ERROR BIT(1)
+
+static bool nxnn_ram_range(uint32_t addr, uint32_t len, bool write)
+{
+    MemoryRegionSection section = memory_region_find(get_system_memory(),
+                                                     addr, len);
+    bool valid = section.mr && section.offset_within_address_space == addr &&
+                 int128_ge(section.size, int128_make64(len)) &&
+                 memory_region_is_ram(section.mr) &&
+                 (!write || !memory_region_is_rom(section.mr));
+
+    if (section.mr) {
+        memory_region_unref(section.mr);
+    }
+    return valid;
+}
+
+/*
+ * Functional model for one signed INT8 Conv2D, batch 1, NHWC/OHWI.
+ * DMA_EN selects automatic staging/writeback. Host buffers represent the
+ * staged tensors for this operation. Nonzero SRAM offsets, SRAM reuse,
+ * and QM/QS requantization need their hardware programming rules.
+ * Bias is optional little-endian signed INT32 per output channel.
+ * Without QM/QS, add OUT_ZP to the accumulator and apply the signed clamp.
+ * STATUS bits are provisional. Execution is synchronous in QEMU.
+ */
+static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
+{
+    const uint32_t *cfg = &s->regs[NXNN_SHAPE_SLOT];
+    const uint32_t *ifm = &s->regs[NXNN_IFM_SLOT];
+    const uint32_t *wgt = &s->regs[NXNN_WGT_SLOT];
+    const uint32_t *bia = &s->regs[NXNN_BIA_SLOT];
+    const uint32_t *ofm = &s->regs[NXNN_OFM_SLOT];
+    int ih = cfg[0] >> 16, iw = cfg[0] & 0xffff;
+    int oh = cfg[1] >> 16, ow = cfg[1] & 0xffff;
+    int ic = cfg[2] >> 16, oc = cfg[2] & 0xffff;
+    int kh = cfg[3] >> 8, kw = cfg[3] & 0xff;
+    int sh = (cfg[4] >> 12) & 15, sw = (cfg[4] >> 8) & 15;
+    int dh = (cfg[4] >> 4) & 15, dw = cfg[4] & 15;
+    int pt = cfg[5] >> 24, pb = (cfg[5] >> 16) & 255;
+    int pl = (cfg[5] >> 8) & 255, pr = cfg[5] & 255;
+    int inzp = (int8_t)(cfg[6] >> 24), outzp = (int8_t)(cfg[6] >> 16);
+    int low = (int8_t)(cfg[7] >> 8), high = (int8_t)cfg[7];
+    int span_h = ih + pt + pb - ((kh - 1) * dh + 1);
+    int span_w = iw + pl + pr - ((kw - 1) * dw + 1);
+    uint64_t in_len = (uint64_t)ih * iw * ic;
+    uint64_t wgt_len = (uint64_t)oc * kh * kw * ic;
+    uint64_t out_len = (uint64_t)oh * ow * oc;
+    bool has_bias = bia[2] & NXNN_DMA_EN;
+    g_autofree int8_t *input = NULL;
+    g_autofree int8_t *weights = NULL;
+    g_autofree uint8_t *bias = NULL;
+    g_autofree int8_t *output = NULL;
+
+    if (ifm[2] != NXNN_DMA_EN || wgt[2] != NXNN_DMA_EN ||
+        ofm[2] != NXNN_DMA_EN || (has_bias && bia[2] != NXNN_DMA_EN) ||
+        (s->regs[NXNN_QM_SLOT + 2] | s->regs[NXNN_QS_SLOT + 2]) &
+            NXNN_DMA_EN) {
+        return 6 << 1; /* UNSUPPORTED */
+    }
+    if (!in_len || !wgt_len || !out_len || !sh || !sw || !dh || !dw ||
+        span_h < 0 || span_w < 0 || oh != span_h / sh + 1 ||
+        ow != span_w / sw + 1 || low > high ||
+        in_len != ifm[1] || wgt_len != wgt[1] || out_len != ofm[1] ||
+        (has_bias && bia[1] != 4 * oc)) {
+        return 2 << 1; /* INVALID_CONFIG */
+    }
+    /* Bound host memory and time spent under the BQL for a guest command. */
+    if (in_len > 16 * MiB || (uint64_t)oh * ow * wgt_len > 16 * MiB) {
+        return 6 << 1;
+    }
+    if (!nxnn_ram_range(ifm[0], ifm[1], false) ||
+        !nxnn_ram_range(wgt[0], wgt[1], false) ||
+        !nxnn_ram_range(ofm[0], ofm[1], true) ||
+        (has_bias && !nxnn_ram_range(bia[0], bia[1], false))) {
+        return 3 << 1; /* INVALID_ADDRESS */
+    }
+    input = g_malloc(in_len);
+    weights = g_malloc(wgt_len);
+    output = g_malloc(out_len);
+    bias = has_bias ? g_malloc(bia[1]) : NULL;
+    if (address_space_read(&address_space_memory, ifm[0],
+                           MEMTXATTRS_UNSPECIFIED, input, in_len) != MEMTX_OK ||
+        address_space_read(&address_space_memory, wgt[0],
+                           MEMTXATTRS_UNSPECIFIED, weights, wgt_len) != MEMTX_OK ||
+        (has_bias && address_space_read(&address_space_memory, bia[0],
+                     MEMTXATTRS_UNSPECIFIED, bias, bia[1]) != MEMTX_OK)) {
+        s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
+        return 1;
+    }
+    for (int y = 0; y < oh; y++) {
+        for (int x = 0; x < ow; x++) {
+            for (int c = 0; c < oc; c++) {
+                int64_t sum = has_bias ? (int32_t)ldl_le_p(bias + 4 * c) : 0;
+
+                for (int ky = 0; ky < kh; ky++) {
+                    for (int kx = 0; kx < kw; kx++) {
+                        int iy = y * sh + ky * dh - pt;
+                        int ix = x * sw + kx * dw - pl;
+
+                        if (iy < 0 || iy >= ih || ix < 0 || ix >= iw) {
+                            continue;
+                        }
+                        const int8_t *in = input + (iy * iw + ix) * ic;
+                        const int8_t *w = weights + ((c * kh + ky) * kw + kx) * ic;
+
+                        for (int k = 0; k < ic; k++) {
+                            sum += (in[k] - inzp) * w[k];
+                        }
+                    }
+                }
+                output[(y * ow + x) * oc + c] = CLAMP(sum + outzp, low, high);
+            }
+        }
+    }
+    s->regs[NXNN_STATUS_SLOT] =
+        address_space_write(&address_space_memory, ofm[0],
+                            MEMTXATTRS_UNSPECIFIED, output, out_len) == MEMTX_OK
+        ? NXNN_STATUS_DONE : NXNN_STATUS_ERROR;
+    return 1; /* ACCEPTED */
+}
+
+static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
+                                    uint64_t rs1, uint64_t rs2)
+{
+    EvalSoCNxnnState *s = opaque;
+    unsigned type = rs1 & 0x3ff;
+    unsigned mode = (rs1 >> 10) & 0xf;
+
+    if (op == NXNN_START) {
+        if ((rs1 >> 14) || type > 3 ||
+            (type < 2 && mode != 0) ||
+            (type == 2 && mode > 2) || (type == 3 && mode > 9)) {
+            return 0x01 << 1; /* BAD_SELECTOR */
+        }
+        s->regs[NXNN_STATUS_SLOT] = 0;
+        return type == 0 ? nxnn_conv2d(s) : 0x06 << 1;
+    }
+    if (op == NXNN_DMA_START) {
+        /*
+         * TODO: Transfer LEN bytes for each tensor with DMA_EN set.
+         * IFM, WGT, BIA, QM and QS move from the external bus address
+         * BADDR to internal SRAM at SRAM_OFF. OFM moves in the opposite
+         * direction: read the result from internal SRAM at SRAM_OFF and
+         * write it to the external SRAM address OFM_BADDR.
+         *
+         * The map defines a 24-bit SRAM_OFF field, but does not define its
+         * address unit, whether offsets share one SRAM address space or
+         * are relative to separate tensor buffers, or the capacity and
+         * alignment of each range. Once specified, convert SRAM_OFF into
+         * a byte offset and check that the entire LEN-byte span fits in
+         * the selected SRAM range before transferring data. Also define
+         * external address validation and the completion/error status and
+         * IRQ behavior before accepting submissions.
+         */
+        return 0x06 << 1; /* UNSUPPORTED */
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(nxnn_registers); i++) {
+        uint32_t mask = nxnn_registers[i].mask;
+
+        if (rs1 != nxnn_registers[i].id) {
+            continue;
+        }
+        if (op == NXNN_READ) {
+            return s->regs[i];
+        }
+        if (mask && !(rs2 & ~(uint64_t)mask)) {
+            s->regs[i] = rs2;
+            return 1; /* CFG_VALID */
+        }
+        break;
+    }
+    return op == NXNN_READ ? UINT32_MAX : 0;
+}
+
+static void evalsoc_nxnn_reset_hold(Object *obj)
+{
+    EvalSoCNxnnState *s = (EvalSoCNxnnState *)obj;
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static const VMStateDescription vmstate_evalsoc_nxnn = {
+    .name = TYPE_EVALSOC_NXNN,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, EvalSoCNxnnState,
+                             ARRAY_SIZE(nxnn_registers)),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void evalsoc_nxnn_class_init(ObjectClass *oc, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+
+    dc->user_creatable = false;
+    dc->vmsd = &vmstate_evalsoc_nxnn;
+    rc->phases.hold = evalsoc_nxnn_reset_hold;
+}
+
+static const TypeInfo evalsoc_nxnn_type = {
+    .name = TYPE_EVALSOC_NXNN,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(EvalSoCNxnnState),
+    .class_init = evalsoc_nxnn_class_init,
+};
+
 static void evalsoc_machine_init_register_types(void)
 {
     type_register_static(&evalsoc_machine_typeinfo);
 }
 
 type_init(evalsoc_machine_init_register_types)
+
+static void evalsoc_nxnn_register_type(void)
+{
+    type_register_static(&evalsoc_nxnn_type);
+}
+type_init(evalsoc_nxnn_register_type)
 
 
 
@@ -1867,6 +2145,18 @@ static void riscv_evalsoc_soc_realize(DeviceState *dev, Error **errp)
     qdev_prop_set_uint64(DEVICE(&s->cpus), "resetvec", s->boot_addr);
 
     sysbus_realize(SYS_BUS_DEVICE(&s->cpus), &error_abort);
+    if (tcg_enabled()) {
+        DeviceState *nxnn = qdev_new(TYPE_EVALSOC_NXNN);
+
+        object_property_add_child(OBJECT(s), "nxnn", OBJECT(nxnn));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(nxnn), &error_abort);
+        for (unsigned hart = 0; hart < s->cpus.num_harts; hart++) {
+            RISCVCPU *cpu = &s->cpus.harts[hart];
+
+            cpu->nxnn_execute = evalsoc_nxnn_execute;
+            cpu->nxnn_opaque = nxnn;
+        }
+    }
     evalsoc_resolve_auto_big_endian(&s->cpus, ms);
     big_endian = evalsoc_cpu_big_endian(&s->cpus.harts[0]);
 
