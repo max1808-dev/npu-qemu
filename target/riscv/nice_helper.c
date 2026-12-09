@@ -25,6 +25,14 @@
 #include "nxnn.h"
 #ifndef CONFIG_USER_ONLY
 #include "qemu/main-loop.h"
+#include "trace.h"
+
+static const char * const nxnn_mnemonics[] = {
+    [NXNN_CONFIG] = "nx.npu.config",
+    [NXNN_READ] = "nx.npu.read",
+    [NXNN_START] = "nx.npu.start",
+    [NXNN_DMA_START] = "nx.npu.dma.start",
+};
 #endif
 
 void HELPER(nxnn)(CPURISCVState *env, uint32_t insn)
@@ -55,6 +63,8 @@ void HELPER(nxnn)(CPURISCVState *env, uint32_t insn)
         env->gpr[rd] = env->xl == MXL_RV32
                        ? (target_ulong)(int32_t)result : (target_ulong)result;
     }
+    trace_riscv_nxnn_exec(env->mhartid, insn, nxnn_mnemonics[op],
+                         rs1, rs2, rd, result);
 #else
     riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
 #endif

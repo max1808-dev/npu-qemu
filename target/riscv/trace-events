@@ -1,6 +1,9 @@
 # cpu_helper.c
 riscv_trap(uint64_t hartid, bool async, uint64_t cause, uint64_t epc, uint64_t tval, const char *desc) "hart:%"PRId64", async:%d, cause:%"PRId64", epc:0x%"PRIx64", tval:0x%"PRIx64", desc=%s"
 
+# nice_helper.c
+riscv_nxnn_exec(uint64_t hartid, uint32_t insn, const char *mnemonic, uint64_t rs1, uint64_t rs2, unsigned rd, uint32_t result) "hart=%" PRIu64 " insn=0x%08" PRIx32 " op=%s rs1=0x%" PRIx64 " rs2=0x%" PRIx64 " rd=x%u result=0x%08" PRIx32
+
 # pmp.c
 pmpcfg_csr_read(uint64_t mhartid, uint32_t reg_index, uint64_t val) "hart %" PRIu64 ": read reg%" PRIu32", val: 0x%" PRIx64
 pmpcfg_csr_write(uint64_t mhartid, uint32_t reg_index, uint64_t val) "hart %" PRIu64 ": write reg%" PRIu32", val: 0x%" PRIx64
