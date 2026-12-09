@@ -1949,7 +1949,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
     if (ifm[2] != NXNN_DMA_EN || wgt[2] != NXNN_DMA_EN ||
         ofm[2] != NXNN_DMA_EN || (has_bias && bia[2] != NXNN_DMA_EN) ||
         (requantize && (qm[2] != NXNN_DMA_EN || qs[2] != NXNN_DMA_EN))) {
-        return 6 << 1; /* UNSUPPORTED */
+        return 6; /* UNSUPPORTED */
     }
     if (!in_len || !wgt_len || !out_len || !sh || !sw || !dh || !dw ||
         span_h < 0 || span_w < 0 || oh != span_h / sh + 1 ||
@@ -1957,11 +1957,11 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
         in_len != ifm[1] || wgt_len != wgt[1] || out_len != ofm[1] ||
         (has_bias && bia[1] != 4 * oc) ||
         (requantize && (qm[1] != 4 * oc || qs[1] != 4 * oc))) {
-        return 2 << 1; /* INVALID_CONFIG */
+        return 2; /* INVALID_CONFIG */
     }
     /* Bound host memory and time spent under the BQL for a guest command. */
     if (in_len > 16 * MiB || (uint64_t)oh * ow * wgt_len > 16 * MiB) {
-        return 6 << 1;
+        return 6;
     }
     if (!nxnn_ram_range(ifm[0], ifm[1], false) ||
         !nxnn_ram_range(wgt[0], wgt[1], false) ||
@@ -1969,7 +1969,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
         (has_bias && !nxnn_ram_range(bia[0], bia[1], false)) ||
         (requantize && (!nxnn_ram_range(qm[0], qm[1], false) ||
                         !nxnn_ram_range(qs[0], qs[1], false)))) {
-        return 3 << 1; /* INVALID_ADDRESS */
+        return 3; /* INVALID_ADDRESS */
     }
     input = g_malloc(in_len);
     weights = g_malloc(wgt_len);
@@ -1989,14 +1989,14 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
           address_space_read(&address_space_memory, qs[0], MEMTXATTRS_UNSPECIFIED,
                              shifts, qs[1]) != MEMTX_OK))) {
         s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
-        return 1;
+        return 0; /* Submission accepted; execution failed. */
     }
     for (int c = 0; requantize && c < oc; c++) {
         int shift = (int32_t)ldl_le_p(shifts + 4 * c);
 
         if ((int32_t)ldl_le_p(multipliers + 4 * c) < 0 ||
             shift < -31 || shift > 30) {
-            return 2 << 1; /* INVALID_CONFIG */
+            return 2; /* INVALID_CONFIG */
         }
     }
     for (int y = 0; y < oh; y++) {
@@ -2026,7 +2026,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
 
                     if (sum < INT32_MIN / scale || sum > INT32_MAX / scale) {
                         s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
-                        return 1;
+                        return 0; /* Submission accepted; execution failed. */
                     }
                     sum = nxnn_requantize(sum, ldl_le_p(multipliers + 4 * c),
                                           shift);
@@ -2039,7 +2039,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
         address_space_write(&address_space_memory, ofm[0],
                             MEMTXATTRS_UNSPECIFIED, output, out_len) == MEMTX_OK
         ? NXNN_STATUS_DONE : NXNN_STATUS_ERROR;
-    return 1; /* ACCEPTED */
+    return 0; /* Submission accepted. */
 }
 
 static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
@@ -2053,10 +2053,10 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
         if ((rs1 >> 14) || type > 3 ||
             (type < 2 && mode != 0) ||
             (type == 2 && mode > 2) || (type == 3 && mode > 9)) {
-            return 0x01 << 1; /* BAD_SELECTOR */
+            return 1; /* BAD_SELECTOR */
         }
         s->regs[NXNN_STATUS_SLOT] = 0;
-        return type == 0 ? nxnn_conv2d(s) : 0x06 << 1;
+        return type == 0 ? nxnn_conv2d(s) : 6; /* UNSUPPORTED */
     }
     if (op == NXNN_DMA_START) {
         /*
@@ -2075,7 +2075,7 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
          * external address validation and the completion/error status and
          * IRQ behavior before accepting submissions.
          */
-        return 0x06 << 1; /* UNSUPPORTED */
+        return 6; /* UNSUPPORTED */
     }
     for (size_t i = 0; i < ARRAY_SIZE(nxnn_registers); i++) {
         uint32_t mask = nxnn_registers[i].mask;
@@ -2088,11 +2088,11 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
         }
         if (mask && !(rs2 & ~(uint64_t)mask)) {
             s->regs[i] = rs2;
-            return 1; /* CFG_VALID */
+            return 0;
         }
         break;
     }
-    return op == NXNN_READ ? UINT32_MAX : 0;
+    return op == NXNN_READ ? UINT32_MAX : 1;
 }
 
 static void evalsoc_nxnn_reset_hold(Object *obj)
