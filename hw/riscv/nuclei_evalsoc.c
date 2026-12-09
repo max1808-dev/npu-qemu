@@ -23,10 +23,11 @@
 #include "qemu/bswap.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/boards.h"
 #include "exec/address-spaces.h"
-#include "qemu/bswap.h"
 #include "hw/loader.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
@@ -1853,6 +1854,7 @@ static const struct {
 typedef struct EvalSoCNxnnState {
     SysBusDevice parent_obj;
     uint32_t regs[ARRAY_SIZE(nxnn_registers)];
+    QEMUTimer compute_timer;
 } EvalSoCNxnnState;
 
 enum {
@@ -1868,7 +1870,8 @@ enum {
 
 #define NXNN_DMA_EN BIT(24)
 #define NXNN_STATUS_BUSY BIT(0)
-#define NXNN_STATUS_ERROR BIT(1)
+/* Model asynchronous completion without claiming hardware cycle timing. */
+#define NXNN_COMPUTE_DELAY_NS 10000
 
 static bool nxnn_ram_range(uint32_t addr, uint32_t len, bool write)
 {
@@ -1911,10 +1914,10 @@ static int32_t nxnn_requantize(int32_t value, int32_t multiplier, int shift)
  * QM/QS are optional paired little-endian INT32 arrays per output channel:
  * nonnegative Q31 multipliers and signed shifts in [-31, 30].
  * Add OUT_ZP after requantization, then apply the signed clamp.
- * BUSY covers input staging, compute and OFM writeback. Execution is
- * synchronous in QEMU, so the submitting hart sees idle on return.
+ * Submission validates the configuration without moving tensors. BUSY
+ * protects the registers until the deferred invocation has finished.
  */
-static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
+static uint32_t nxnn_conv2d(EvalSoCNxnnState *s, bool validate_only)
 {
     const uint32_t *cfg = &s->regs[NXNN_SHAPE_SLOT];
     const uint32_t *ifm = &s->regs[NXNN_IFM_SLOT];
@@ -1972,7 +1975,9 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
                         !nxnn_ram_range(qs[0], qs[1], false)))) {
         return 3; /* INVALID_ADDRESS */
     }
-    s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_BUSY;
+    if (validate_only) {
+        return 0;
+    }
     input = g_malloc(in_len);
     weights = g_malloc(wgt_len);
     output = g_malloc(out_len);
@@ -1990,15 +1995,13 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
                              multipliers, qm[1]) != MEMTX_OK ||
           address_space_read(&address_space_memory, qs[0], MEMTXATTRS_UNSPECIFIED,
                              shifts, qs[1]) != MEMTX_OK))) {
-        s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
-        return 0; /* Submission accepted; execution failed. */
+        return 1;
     }
     for (int c = 0; requantize && c < oc; c++) {
         int shift = (int32_t)ldl_le_p(shifts + 4 * c);
 
         if ((int32_t)ldl_le_p(multipliers + 4 * c) < 0 ||
             shift < -31 || shift > 30) {
-            s->regs[NXNN_STATUS_SLOT] = 0;
             return 2; /* INVALID_CONFIG */
         }
     }
@@ -2028,8 +2031,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
                     int64_t scale = 1LL << MAX(shift, 0);
 
                     if (sum < INT32_MIN / scale || sum > INT32_MAX / scale) {
-                        s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
-                        return 0; /* Submission accepted; execution failed. */
+                        return 1;
                     }
                     sum = nxnn_requantize(sum, ldl_le_p(multipliers + 4 * c),
                                           shift);
@@ -2038,11 +2040,22 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
             }
         }
     }
-    s->regs[NXNN_STATUS_SLOT] =
+    MemTxResult write_result =
         address_space_write(&address_space_memory, ofm[0],
-                            MEMTXATTRS_UNSPECIFIED, output, out_len) == MEMTX_OK
-        ? 0 : NXNN_STATUS_ERROR;
-    return 0; /* Submission accepted. */
+                            MEMTXATTRS_UNSPECIFIED, output, out_len);
+    return write_result == MEMTX_OK ? 0 : 1;
+}
+
+static void evalsoc_nxnn_compute(void *opaque)
+{
+    EvalSoCNxnnState *s = opaque;
+    uint32_t result = nxnn_conv2d(s, false);
+
+    if (result != 0) {
+        /* The guest ABI currently defines no post-submit error indication. */
+        qemu_log_mask(LOG_GUEST_ERROR, "NXNN Conv2D failed after acceptance\n");
+    }
+    s->regs[NXNN_STATUS_SLOT] = 0;
 }
 
 static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
@@ -2062,8 +2075,18 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
             (type == 2 && mode > 2) || (type == 3 && mode > 9)) {
             return 1; /* BAD_SELECTOR */
         }
-        s->regs[NXNN_STATUS_SLOT] = 0;
-        return type == 0 ? nxnn_conv2d(s) : 6; /* UNSUPPORTED */
+        if (type != 0) {
+            return 6; /* UNSUPPORTED */
+        }
+        uint32_t result = nxnn_conv2d(s, true);
+
+        if (result != 0) {
+            return result;
+        }
+        s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_BUSY;
+        timer_mod(&s->compute_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NXNN_COMPUTE_DELAY_NS);
+        return 0;
     }
     if (op == NXNN_DMA_START) {
         /*
@@ -2106,16 +2129,32 @@ static void evalsoc_nxnn_reset_hold(Object *obj)
 {
     EvalSoCNxnnState *s = (EvalSoCNxnnState *)obj;
 
+    timer_del(&s->compute_timer);
     memset(s->regs, 0, sizeof(s->regs));
+}
+
+static void evalsoc_nxnn_init(Object *obj)
+{
+    EvalSoCNxnnState *s = (EvalSoCNxnnState *)obj;
+
+    timer_init_ns(&s->compute_timer, QEMU_CLOCK_VIRTUAL, evalsoc_nxnn_compute, s);
+}
+
+static void evalsoc_nxnn_finalize(Object *obj)
+{
+    EvalSoCNxnnState *s = (EvalSoCNxnnState *)obj;
+
+    timer_del(&s->compute_timer);
 }
 
 static const VMStateDescription vmstate_evalsoc_nxnn = {
     .name = TYPE_EVALSOC_NXNN,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, EvalSoCNxnnState,
                              ARRAY_SIZE(nxnn_registers)),
+        VMSTATE_TIMER_V(compute_timer, EvalSoCNxnnState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2134,6 +2173,8 @@ static const TypeInfo evalsoc_nxnn_type = {
     .name = TYPE_EVALSOC_NXNN,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(EvalSoCNxnnState),
+    .instance_init = evalsoc_nxnn_init,
+    .instance_finalize = evalsoc_nxnn_finalize,
     .class_init = evalsoc_nxnn_class_init,
 };
 

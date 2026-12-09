@@ -1185,6 +1185,10 @@ static bool decode_nxnn(DisasContext *ctx, uint32_t insn)
         (insn & 0xfffff07f) != 0x0600400b) {
         return false;
     }
+    if ((insn >> 25) == 2) {
+        /* START reads the virtual clock to schedule deferred execution. */
+        translator_io_start(&ctx->base);
+    }
     decode_save_opc(ctx, 0);
     gen_helper_nxnn(tcg_env, tcg_constant_i32(insn));
     return true;
