@@ -1885,13 +1885,32 @@ static bool nxnn_ram_range(uint32_t addr, uint32_t len, bool write)
     return valid;
 }
 
+/* TFLM INT8 double rounding: rounded Q31 high multiply then rounded shift. */
+static int32_t nxnn_requantize(int32_t value, int32_t multiplier, int shift)
+{
+    int64_t scaled = (int64_t)value * ((int64_t)1 << MAX(shift, 0));
+    int64_t product = scaled * multiplier;
+    int32_t high = (product + (1LL << 30)) >> 31;
+
+    if (shift < 0) {
+        int64_t divisor = 1LL << -shift;
+        int64_t amount = high < 0 ? -(int64_t)high : high;
+        int64_t rounded = (amount + divisor / 2) / divisor;
+
+        return high < 0 ? -rounded : rounded;
+    }
+    return high;
+}
+
 /*
  * Functional model for one signed INT8 Conv2D, batch 1, NHWC/OHWI.
  * DMA_EN selects automatic staging/writeback. Host buffers represent the
- * staged tensors for this operation. Nonzero SRAM offsets, SRAM reuse,
- * and QM/QS requantization need their hardware programming rules.
+ * staged tensors for this operation. Nonzero SRAM offsets and SRAM reuse
+ * need their hardware programming rules.
  * Bias is optional little-endian signed INT32 per output channel.
- * Without QM/QS, add OUT_ZP to the accumulator and apply the signed clamp.
+ * QM/QS are optional paired little-endian INT32 arrays per output channel:
+ * nonnegative Q31 multipliers and signed shifts in [-31, 30].
+ * Add OUT_ZP after requantization, then apply the signed clamp.
  * STATUS bits are provisional. Execution is synchronous in QEMU.
  */
 static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
@@ -1900,6 +1919,8 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
     const uint32_t *ifm = &s->regs[NXNN_IFM_SLOT];
     const uint32_t *wgt = &s->regs[NXNN_WGT_SLOT];
     const uint32_t *bia = &s->regs[NXNN_BIA_SLOT];
+    const uint32_t *qm = &s->regs[NXNN_QM_SLOT];
+    const uint32_t *qs = &s->regs[NXNN_QS_SLOT];
     const uint32_t *ofm = &s->regs[NXNN_OFM_SLOT];
     int ih = cfg[0] >> 16, iw = cfg[0] & 0xffff;
     int oh = cfg[1] >> 16, ow = cfg[1] & 0xffff;
@@ -1917,22 +1938,25 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
     uint64_t wgt_len = (uint64_t)oc * kh * kw * ic;
     uint64_t out_len = (uint64_t)oh * ow * oc;
     bool has_bias = bia[2] & NXNN_DMA_EN;
+    bool requantize = (qm[2] | qs[2]) & NXNN_DMA_EN;
     g_autofree int8_t *input = NULL;
     g_autofree int8_t *weights = NULL;
     g_autofree uint8_t *bias = NULL;
+    g_autofree uint8_t *multipliers = NULL;
+    g_autofree uint8_t *shifts = NULL;
     g_autofree int8_t *output = NULL;
 
     if (ifm[2] != NXNN_DMA_EN || wgt[2] != NXNN_DMA_EN ||
         ofm[2] != NXNN_DMA_EN || (has_bias && bia[2] != NXNN_DMA_EN) ||
-        (s->regs[NXNN_QM_SLOT + 2] | s->regs[NXNN_QS_SLOT + 2]) &
-            NXNN_DMA_EN) {
+        (requantize && (qm[2] != NXNN_DMA_EN || qs[2] != NXNN_DMA_EN))) {
         return 6 << 1; /* UNSUPPORTED */
     }
     if (!in_len || !wgt_len || !out_len || !sh || !sw || !dh || !dw ||
         span_h < 0 || span_w < 0 || oh != span_h / sh + 1 ||
         ow != span_w / sw + 1 || low > high ||
         in_len != ifm[1] || wgt_len != wgt[1] || out_len != ofm[1] ||
-        (has_bias && bia[1] != 4 * oc)) {
+        (has_bias && bia[1] != 4 * oc) ||
+        (requantize && (qm[1] != 4 * oc || qs[1] != 4 * oc))) {
         return 2 << 1; /* INVALID_CONFIG */
     }
     /* Bound host memory and time spent under the BQL for a guest command. */
@@ -1942,21 +1966,38 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
     if (!nxnn_ram_range(ifm[0], ifm[1], false) ||
         !nxnn_ram_range(wgt[0], wgt[1], false) ||
         !nxnn_ram_range(ofm[0], ofm[1], true) ||
-        (has_bias && !nxnn_ram_range(bia[0], bia[1], false))) {
+        (has_bias && !nxnn_ram_range(bia[0], bia[1], false)) ||
+        (requantize && (!nxnn_ram_range(qm[0], qm[1], false) ||
+                        !nxnn_ram_range(qs[0], qs[1], false)))) {
         return 3 << 1; /* INVALID_ADDRESS */
     }
     input = g_malloc(in_len);
     weights = g_malloc(wgt_len);
     output = g_malloc(out_len);
     bias = has_bias ? g_malloc(bia[1]) : NULL;
+    multipliers = requantize ? g_malloc(qm[1]) : NULL;
+    shifts = requantize ? g_malloc(qs[1]) : NULL;
     if (address_space_read(&address_space_memory, ifm[0],
                            MEMTXATTRS_UNSPECIFIED, input, in_len) != MEMTX_OK ||
         address_space_read(&address_space_memory, wgt[0],
                            MEMTXATTRS_UNSPECIFIED, weights, wgt_len) != MEMTX_OK ||
         (has_bias && address_space_read(&address_space_memory, bia[0],
-                     MEMTXATTRS_UNSPECIFIED, bias, bia[1]) != MEMTX_OK)) {
+                     MEMTXATTRS_UNSPECIFIED, bias, bia[1]) != MEMTX_OK) ||
+        (requantize &&
+         (address_space_read(&address_space_memory, qm[0], MEMTXATTRS_UNSPECIFIED,
+                             multipliers, qm[1]) != MEMTX_OK ||
+          address_space_read(&address_space_memory, qs[0], MEMTXATTRS_UNSPECIFIED,
+                             shifts, qs[1]) != MEMTX_OK))) {
         s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
         return 1;
+    }
+    for (int c = 0; requantize && c < oc; c++) {
+        int shift = (int32_t)ldl_le_p(shifts + 4 * c);
+
+        if ((int32_t)ldl_le_p(multipliers + 4 * c) < 0 ||
+            shift < -31 || shift > 30) {
+            return 2 << 1; /* INVALID_CONFIG */
+        }
     }
     for (int y = 0; y < oh; y++) {
         for (int x = 0; x < ow; x++) {
@@ -1978,6 +2019,17 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
                             sum += (in[k] - inzp) * w[k];
                         }
                     }
+                }
+                if (requantize) {
+                    int shift = (int32_t)ldl_le_p(shifts + 4 * c);
+                    int64_t scale = 1LL << MAX(shift, 0);
+
+                    if (sum < INT32_MIN / scale || sum > INT32_MAX / scale) {
+                        s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_ERROR;
+                        return 1;
+                    }
+                    sum = nxnn_requantize(sum, ldl_le_p(multipliers + 4 * c),
+                                          shift);
                 }
                 output[(y * ow + x) * oc + c] = CLAMP(sum + outzp, low, high);
             }
