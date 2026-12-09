@@ -1822,23 +1822,23 @@ static const struct {
     { 0x0002, UINT32_MAX },
     { 0x0100, 0 },
     { 0x1000, UINT32_MAX },
-    { 0x1001, UINT32_MAX },
-    { 0x1002, 0x01ffffff },
+    { 0x1001, 0x00ffffff },
+    { 0x1002, 0x00ffffff },
     { 0x1010, UINT32_MAX },
-    { 0x1011, UINT32_MAX },
-    { 0x1012, 0x01ffffff },
+    { 0x1011, 0x00ffffff },
+    { 0x1012, 0x00ffffff },
     { 0x1020, UINT32_MAX },
-    { 0x1021, UINT32_MAX },
-    { 0x1022, 0x01ffffff },
+    { 0x1021, 0x00ffffff },
+    { 0x1022, 0x00ffffff },
     { 0x1030, UINT32_MAX },
-    { 0x1031, UINT32_MAX },
-    { 0x1032, 0x01ffffff },
+    { 0x1031, 0x00ffffff },
+    { 0x1032, 0x00ffffff },
     { 0x1040, UINT32_MAX },
-    { 0x1041, UINT32_MAX },
-    { 0x1042, 0x01ffffff },
+    { 0x1041, 0x00ffffff },
+    { 0x1042, 0x00ffffff },
     { 0x1050, UINT32_MAX },
-    { 0x1051, UINT32_MAX },
-    { 0x1052, 0x01ffffff },
+    { 0x1051, 0x00ffffff },
+    { 0x1052, 0x00ffffff },
     { 0x2000, UINT32_MAX },
     { 0x2001, UINT32_MAX },
     { 0x2002, UINT32_MAX },
@@ -1847,6 +1847,7 @@ static const struct {
     { 0x2011, UINT32_MAX },
     { 0x2012, 0xffff0000 },
     { 0x2013, 0x0000ffff },
+    { 0x0003, 0x0000003f }, /* RELOAD */
 };
 
 #define TYPE_EVALSOC_NXNN "evalsoc-nxnn"
@@ -1866,9 +1867,15 @@ enum {
     NXNN_QS_SLOT = 16,
     NXNN_OFM_SLOT = 19,
     NXNN_SHAPE_SLOT = 22,
+    NXNN_RELOAD_SLOT = 30,
 };
 
-#define NXNN_DMA_EN BIT(24)
+#define NXNN_IFM_DMA_EN BIT(5)
+#define NXNN_WGT_DMA_EN BIT(4)
+#define NXNN_BIA_DMA_EN BIT(3)
+#define NXNN_QM_DMA_EN  BIT(2)
+#define NXNN_QS_DMA_EN  BIT(1)
+#define NXNN_OFM_DMA_EN BIT(0)
 #define NXNN_STATUS_BUSY BIT(0)
 /* Model asynchronous completion without claiming hardware cycle timing. */
 #define NXNN_COMPUTE_DELAY_NS 10000
@@ -1907,9 +1914,13 @@ static int32_t nxnn_requantize(int32_t value, int32_t multiplier, int shift)
 
 /*
  * Functional model for one signed INT8 Conv2D, batch 1, NHWC/OHWI.
- * DMA_EN selects automatic staging/writeback. Host buffers represent the
- * staged tensors for this operation. Nonzero SRAM offsets and SRAM reuse
- * need their hardware programming rules.
+ * START reloads enabled input tensors from guest memory into NPU SRAM.
+ * This model uses temporary host buffers for those inputs. A clear input
+ * bit skips the reload in hardware; reusing SRAM contents across starts
+ * and nonzero SRAM offsets still need their hardware programming rules.
+ * The model currently requires IFM and weights to be reloaded, treats a
+ * disabled bias/quantization stream as absent, and uses OFM_DMA_EN for
+ * automatic output writeback.
  * Bias is optional little-endian signed INT32 per output channel.
  * QM/QS are optional paired little-endian INT32 arrays per output channel:
  * nonnegative Q31 multipliers and signed shifts in [-31, 30].
@@ -1941,8 +1952,11 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s, bool validate_only)
     uint64_t in_len = (uint64_t)ih * iw * ic;
     uint64_t wgt_len = (uint64_t)oc * kh * kw * ic;
     uint64_t out_len = (uint64_t)oh * ow * oc;
-    bool has_bias = bia[2] & NXNN_DMA_EN;
-    bool requantize = (qm[2] | qs[2]) & NXNN_DMA_EN;
+    uint32_t reload = s->regs[NXNN_RELOAD_SLOT];
+    uint32_t required = NXNN_IFM_DMA_EN | NXNN_WGT_DMA_EN | NXNN_OFM_DMA_EN;
+    uint32_t quant_mask = NXNN_QM_DMA_EN | NXNN_QS_DMA_EN;
+    bool has_bias = reload & NXNN_BIA_DMA_EN;
+    bool requantize = reload & quant_mask;
     g_autofree int8_t *input = NULL;
     g_autofree int8_t *weights = NULL;
     g_autofree uint8_t *bias = NULL;
@@ -1950,9 +1964,9 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s, bool validate_only)
     g_autofree uint8_t *shifts = NULL;
     g_autofree int8_t *output = NULL;
 
-    if (ifm[2] != NXNN_DMA_EN || wgt[2] != NXNN_DMA_EN ||
-        ofm[2] != NXNN_DMA_EN || (has_bias && bia[2] != NXNN_DMA_EN) ||
-        (requantize && (qm[2] != NXNN_DMA_EN || qs[2] != NXNN_DMA_EN))) {
+    if ((reload & required) != required || ifm[2] || wgt[2] || ofm[2] ||
+        (has_bias && bia[2]) ||
+        (requantize && ((reload & quant_mask) != quant_mask || qm[2] || qs[2]))) {
         return 6; /* UNSUPPORTED */
     }
     if (!in_len || !wgt_len || !out_len || !sh || !sw || !dh || !dw ||
@@ -2090,7 +2104,7 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
     }
     if (op == NXNN_DMA_START) {
         /*
-         * TODO: Transfer LEN bytes for each tensor with DMA_EN set.
+         * TODO: Transfer LEN bytes for each tensor enabled in RELOAD.
          * IFM, WGT, BIA, QM and QS move from the external bus address
          * BADDR to internal SRAM at SRAM_OFF. OFM moves in the opposite
          * direction: read the result from internal SRAM at SRAM_OFF and
@@ -2149,12 +2163,12 @@ static void evalsoc_nxnn_finalize(Object *obj)
 
 static const VMStateDescription vmstate_evalsoc_nxnn = {
     .name = TYPE_EVALSOC_NXNN,
-    .version_id = 2,
-    .minimum_version_id = 1,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, EvalSoCNxnnState,
                              ARRAY_SIZE(nxnn_registers)),
-        VMSTATE_TIMER_V(compute_timer, EvalSoCNxnnState, 2),
+        VMSTATE_TIMER(compute_timer, EvalSoCNxnnState),
         VMSTATE_END_OF_LIST()
     },
 };
