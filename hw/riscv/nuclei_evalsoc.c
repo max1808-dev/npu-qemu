@@ -1867,7 +1867,7 @@ enum {
 };
 
 #define NXNN_DMA_EN BIT(24)
-#define NXNN_STATUS_DONE BIT(0)
+#define NXNN_STATUS_BUSY BIT(0)
 #define NXNN_STATUS_ERROR BIT(1)
 
 static bool nxnn_ram_range(uint32_t addr, uint32_t len, bool write)
@@ -1911,7 +1911,8 @@ static int32_t nxnn_requantize(int32_t value, int32_t multiplier, int shift)
  * QM/QS are optional paired little-endian INT32 arrays per output channel:
  * nonnegative Q31 multipliers and signed shifts in [-31, 30].
  * Add OUT_ZP after requantization, then apply the signed clamp.
- * STATUS bits are provisional. Execution is synchronous in QEMU.
+ * BUSY covers input staging, compute and OFM writeback. Execution is
+ * synchronous in QEMU, so the submitting hart sees idle on return.
  */
 static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
 {
@@ -1971,6 +1972,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
                         !nxnn_ram_range(qs[0], qs[1], false)))) {
         return 3; /* INVALID_ADDRESS */
     }
+    s->regs[NXNN_STATUS_SLOT] = NXNN_STATUS_BUSY;
     input = g_malloc(in_len);
     weights = g_malloc(wgt_len);
     output = g_malloc(out_len);
@@ -1996,6 +1998,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
 
         if ((int32_t)ldl_le_p(multipliers + 4 * c) < 0 ||
             shift < -31 || shift > 30) {
+            s->regs[NXNN_STATUS_SLOT] = 0;
             return 2; /* INVALID_CONFIG */
         }
     }
@@ -2038,7 +2041,7 @@ static uint32_t nxnn_conv2d(EvalSoCNxnnState *s)
     s->regs[NXNN_STATUS_SLOT] =
         address_space_write(&address_space_memory, ofm[0],
                             MEMTXATTRS_UNSPECIFIED, output, out_len) == MEMTX_OK
-        ? NXNN_STATUS_DONE : NXNN_STATUS_ERROR;
+        ? 0 : NXNN_STATUS_ERROR;
     return 0; /* Submission accepted. */
 }
 
@@ -2048,6 +2051,10 @@ static uint32_t evalsoc_nxnn_execute(void *opaque, unsigned op,
     EvalSoCNxnnState *s = opaque;
     unsigned type = rs1 & 0x3ff;
     unsigned mode = (rs1 >> 10) & 0xf;
+
+    if (op != NXNN_READ && (s->regs[NXNN_STATUS_SLOT] & NXNN_STATUS_BUSY)) {
+        return 4; /* RESOURCE_BUSY */
+    }
 
     if (op == NXNN_START) {
         if ((rs1 >> 14) || type > 3 ||
