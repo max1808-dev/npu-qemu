@@ -179,6 +179,8 @@ typedef struct
     EvalsocAIAType aia_type;
     int aia_guests;
     int8_t cidu_opt;
+    bool mnist_debug;
+    MemoryRegion mnist_debug_region;
 } EvalSoCState;
 
 #define TYPE_RISCV_EVALSOC_MACHINE MACHINE_TYPE_NAME("nuclei_evalsoc")

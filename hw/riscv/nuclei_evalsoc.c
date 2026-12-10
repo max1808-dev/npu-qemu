@@ -71,6 +71,38 @@ uint32_t debug_flag = 0;
 #define DEBUGF(fmt, args...)    {if(debug_flag)printf(fmt ,##args);}
 
 #define IREGION_BASE_ADDR   (0x18000000)
+#define EVALSOC_MNIST_DEBUG_ADDR 0x70080000
+#define EVALSOC_MNIST_DEBUG_SIZE 0x10
+
+static uint64_t evalsoc_mnist_debug_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    EvalSoCState *s = opaque;
+    hwaddr offset = EVALSOC_MNIST_DEBUG_ADDR - s->dlm.base + addr;
+    uint8_t *ram = memory_region_get_ram_ptr(&s->soc.dlm);
+
+    return ldl_le_p(ram + offset);
+}
+
+static void evalsoc_mnist_debug_write(void *opaque, hwaddr addr,
+                                     uint64_t value, unsigned size)
+{
+    EvalSoCState *s = opaque;
+    hwaddr offset = EVALSOC_MNIST_DEBUG_ADDR - s->dlm.base + addr;
+    uint8_t *ram = memory_region_get_ram_ptr(&s->soc.dlm);
+
+    stl_le_p(ram + offset, value);
+    memory_region_set_dirty(&s->soc.dlm, offset, sizeof(uint32_t));
+}
+
+/* Preserve DLM readback while exposing marker stores to the MMIO trace. */
+static const MemoryRegionOps evalsoc_mnist_debug_ops = {
+    .read = evalsoc_mnist_debug_read,
+    .write = evalsoc_mnist_debug_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
 #define IREGION_MAX_SIZE    (0x8000000)
 #define IREGION_MIN_SIZE    (0x400000)
 
@@ -1365,6 +1397,23 @@ static void evalsoc_machine_init(MachineState *machine)
                            s->dlm.size, &error_fatal);
     memory_region_add_subregion(system_memory, s->dlm.base,
                                 &s->soc.dlm);
+    if (s->mnist_debug) {
+        if (s->dlm.size < EVALSOC_MNIST_DEBUG_SIZE ||
+            EVALSOC_MNIST_DEBUG_ADDR < s->dlm.base ||
+            EVALSOC_MNIST_DEBUG_ADDR - s->dlm.base >
+                s->dlm.size - EVALSOC_MNIST_DEBUG_SIZE) {
+            error_report("The MNIST debug window at 0x%x must be in DLM",
+                         EVALSOC_MNIST_DEBUG_ADDR);
+            exit(EXIT_FAILURE);
+        }
+        memory_region_init_io(&s->mnist_debug_region, OBJECT(s),
+                              &evalsoc_mnist_debug_ops, s,
+                              "riscv.evalsoc.mnist-debug",
+                              EVALSOC_MNIST_DEBUG_SIZE);
+        memory_region_add_subregion_overlap(system_memory,
+                                            EVALSOC_MNIST_DEBUG_ADDR,
+                                            &s->mnist_debug_region, 1);
+    }
     //sram
     memory_region_init_ram(&s->soc.sram, NULL, "riscv.evalsoc.ram.sram",
                            s->sram.size, &error_fatal);
@@ -1757,6 +1806,16 @@ static void evalsoc_machine_set_aia_guests(Object *obj, const char *val, Error *
     }
 }
 
+static bool evalsoc_machine_get_mnist_debug(Object *obj, Error **errp)
+{
+    return RISCV_EVALSOC_MACHINE(obj)->mnist_debug;
+}
+
+static void evalsoc_machine_set_mnist_debug(Object *obj, bool value, Error **errp)
+{
+    RISCV_EVALSOC_MACHINE(obj)->mnist_debug = value;
+}
+
 static void evalsoc_machine_class_init(ObjectClass *oc, void *data)
 {
     char str[128];
@@ -1768,6 +1827,12 @@ static void evalsoc_machine_class_init(ObjectClass *oc, void *data)
     mc->min_cpus = 1;
     mc->default_cpu_type = EVALSOC_CPU;
     mc->default_cpus = mc->min_cpus;
+
+    object_class_property_add_bool(oc, "mnist-debug",
+                                   evalsoc_machine_get_mnist_debug,
+                                   evalsoc_machine_set_mnist_debug);
+    object_class_property_set_description(oc, "mnist-debug",
+                                          "Trace the MNIST DLM debug window");
 
     object_class_property_add_str(oc, "soc-cfg",
                                    evalsoc_machine_get_soccfg,
