@@ -72,7 +72,7 @@ uint32_t debug_flag = 0;
 
 #define IREGION_BASE_ADDR   (0x18000000)
 #define EVALSOC_MNIST_DEBUG_ADDR 0x70080000
-#define EVALSOC_MNIST_DEBUG_SIZE 0x10
+#define EVALSOC_MNIST_DEBUG_SIZE (0x10 + 36 * sizeof(uint32_t))
 
 static uint64_t evalsoc_mnist_debug_read(void *opaque, hwaddr addr,
                                        unsigned size)
